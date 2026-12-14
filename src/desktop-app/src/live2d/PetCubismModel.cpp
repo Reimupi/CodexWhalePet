@@ -1,6 +1,10 @@
 #include <GL/glew.h>
 
 #include "live2d/PetCubismModel.hpp"
+#include "live2d/MaskBufferSizing.hpp"
+#include "live2d/IdleMovement.hpp"
+#include "live2d/PointerTracking.hpp"
+#include "live2d/FaceEyeMapping.hpp"
 
 #include <CubismDefaultParameterId.hpp>
 #include <CubismFramework.hpp>
@@ -11,12 +15,14 @@
 #include <Motion/CubismLookUpdater.hpp>
 #include <Motion/CubismPhysicsUpdater.hpp>
 #include <Motion/CubismPoseUpdater.hpp>
+#include <Motion/CubismMotionManager.hpp>
 #include <Physics/CubismPhysics.hpp>
 #include <Rendering/OpenGL/CubismRenderer_OpenGLES2.hpp>
 
 #include <QDir>
 #include <QFile>
 #include <QImage>
+#include <QJsonDocument>
 #include <QLoggingCategory>
 
 #include <algorithm>
@@ -25,8 +31,6 @@
 namespace
 {
 constexpr Csm::csmFloat32 MaximumFrameDelta = 0.1F;
-constexpr float Pi = 3.14159265358979323846F;
-constexpr float BreathCycleSeconds = 2.7F;
 constexpr float BlinkClosingSeconds = 0.10F;
 constexpr float BlinkClosedSeconds = 0.06F;
 constexpr float BlinkOpeningSeconds = 0.16F;
@@ -122,19 +126,11 @@ bool PetCubismModel::load(
     }
 
     auto* idManager = Csm::CubismFramework::GetIdManager();
-    breathParameterId_ = idManager->GetId(Csm::DefaultParameterId::ParamBreath);
     leftEyeOpenParameterId_ = idManager->GetId(Csm::DefaultParameterId::ParamEyeLOpen);
     rightEyeOpenParameterId_ = idManager->GetId(Csm::DefaultParameterId::ParamEyeROpen);
 
     _look = Csm::CubismLook::Create();
-    Csm::csmVector<Csm::CubismLook::LookParameterData> lookParameters;
-    lookParameters.PushBack({idManager->GetId(Csm::DefaultParameterId::ParamAngleX), 30.0F});
-    lookParameters.PushBack({idManager->GetId(Csm::DefaultParameterId::ParamAngleY), 0.0F, 30.0F});
-    lookParameters.PushBack({idManager->GetId(Csm::DefaultParameterId::ParamAngleZ), 0.0F, 0.0F, -20.0F});
-    lookParameters.PushBack({idManager->GetId(Csm::DefaultParameterId::ParamBodyAngleX), 10.0F});
-    lookParameters.PushBack({idManager->GetId(Csm::DefaultParameterId::ParamEyeBallX), 1.0F});
-    lookParameters.PushBack({idManager->GetId(Csm::DefaultParameterId::ParamEyeBallY), 0.0F, 1.0F});
-    _look->SetParameters(lookParameters);
+    configurePointerTracking(*_look);
     _updateScheduler.AddUpdatableList(CSM_NEW Csm::CubismLookUpdater(*_look, *_dragManager));
 
     _updateScheduler.SortUpdatableList();
@@ -143,10 +139,29 @@ bool PetCubismModel::load(
     modelSetting_->GetLayoutMap(layout);
     _modelMatrix->SetupFromLayout(layout);
     _model->SaveParameters();
+    motionBindings_ = QJsonDocument::fromJson(readAsset(QStringLiteral("motion-bindings.json"))).object();
+    expressions_.load(assetDirectory_, modelName_);
 
+    const int maskBuffers = maskBufferCount(
+        _model->GetDrawableCount(), _model->GetDrawableMaskCounts(), _model->GetDrawableMasks());
+    qInfo() << "Live2D mask buffers:" << maskBuffers;
     CreateRenderer(
         static_cast<Csm::csmUint32>(std::max(width, 1)),
-        static_cast<Csm::csmUint32>(std::max(height, 1)));
+        static_cast<Csm::csmUint32>(std::max(height, 1)),
+        maskBuffers);
+    // The SDK defaults to a 256px atlas shared by many clipping contexts.
+    // This model has 49 contexts, so large masked areas otherwise get only a
+    // small fraction of that resolution and show visibly blocky edges.
+    GLint maxTextureSize = 0;
+    glGetIntegerv(GL_MAX_TEXTURE_SIZE, &maxTextureSize);
+    const int maskSize = std::max(256, std::min(1024, static_cast<int>(maxTextureSize)));
+    auto* renderer = GetRenderer<Csm::Rendering::CubismRenderer_OpenGLES2>();
+    if (renderer)
+    {
+        renderer->SetDrawableClippingMaskBufferSize(static_cast<float>(maskSize), static_cast<float>(maskSize));
+        renderer->SetOffscreenClippingMaskBufferSize(static_cast<float>(maskSize), static_cast<float>(maskSize));
+        qInfo() << "Live2D mask atlas:" << maskSize << "samples requested:" << 4;
+    }
     if (!loadTextures())
     {
         return false;
@@ -219,20 +234,115 @@ void PetCubismModel::update(const float deltaSeconds)
     const float frameDelta = std::clamp(deltaSeconds, 0.0F, MaximumFrameDelta);
 
     _model->LoadParameters();
-    _updateScheduler.OnLateUpdate(_model, frameDelta);
+    updateActivityMotion(frameDelta);
+    _model->SaveParameters();
+    expressions_.update(*_model, frameDelta);
     updateIdleAnimation(frameDelta);
+    if (speaking_ && !faceActive_)
+    {
+        speakingTime_ += frameDelta;
+        const float syllable = 0.5F + 0.5F * std::sin(speakingTime_ * 16.0F);
+        const float variation = 0.65F + 0.35F * std::sin(speakingTime_ * 3.1F);
+        _model->SetParameterValue(Csm::CubismFramework::GetIdManager()->GetId("ParamMouthOpenY"), syllable * variation * 0.8F);
+    }
+    if (faceActive_)
+    {
+        faceBody_.update(*_model, faceValues_, frameDelta);
+        auto* ids = Csm::CubismFramework::GetIdManager();
+        const auto apply = [this, ids](const char* source, const char* target, float min, float max) {
+            const auto v = faceValues_.value(QLatin1String(source));
+            if (v.isDouble()) _model->SetParameterValue(ids->GetId(target), std::clamp(static_cast<float>(v.toDouble()), min, max));
+        };
+        apply("FaceAngleX", "AngleX", -30, 30);
+        apply("FaceAngleY", "AngleY", -30, 30);
+        apply("FaceAngleZ", "AngleZ", -30, 30);
+        // The model's VTube Studio settings map input 0..0.8 to 0..1.5.
+        const auto applyEye = [this, ids](const char* source, const char* target) {
+            const auto v = faceValues_.value(QLatin1String(source));
+            if (v.isDouble()) _model->SetParameterValue(ids->GetId(target), mapFaceEyeOpen(static_cast<float>(v.toDouble())));
+        };
+        applyEye("EyeOpenLeft", "ParamEyeLOpen");
+        applyEye("EyeOpenRight", "ParamEyeROpen");
+        apply("MouthOpen", "ParamMouthOpenY", 0, 1);
+        apply("MouthSmile", "ParamMouthForm", -1, 1);
+        apply("EyeLeftX", "ParamEyeBallX", -1, 1);
+        apply("EyeLeftY", "ParamEyeBallY", -1, 1);
+    }
+    _updateScheduler.OnLateUpdate(_model, frameDelta);
     _model->Update();
+}
+
+void PetCubismModel::setFaceTracking(const QJsonObject& values, bool active)
+{
+    if (!active) faceBody_.reset();
+    faceValues_ = values;
+    faceActive_ = active;
+}
+
+void PetCubismModel::setSpeaking(bool speaking)
+{
+    speaking_ = speaking;
+    if (!speaking) speakingTime_ = 0.0F;
+}
+
+void PetCubismModel::setActivity(const QString& activity)
+{
+    desiredPose_ = motionBindings_.contains(activity) ? activity : QStringLiteral("idle");
+    expressions_.setActivity(activity);
+}
+
+void PetCubismModel::reloadExpressions()
+{
+    expressions_.load(assetDirectory_, modelName_);
+}
+
+void PetCubismModel::previewExpressions(const QJsonArray& selected, bool enabled)
+{
+    expressions_.setPreview(selected, enabled);
+}
+
+void PetCubismModel::updateActivityMotion(const float deltaSeconds)
+{
+    if (!_motionManager->IsFinished())
+    {
+        _motionManager->UpdateMotion(_model, deltaSeconds);
+        if (!_motionManager->IsFinished()) return;
+        currentPose_ = transitionTarget_;
+        transitionTarget_.clear();
+    }
+    if (currentPose_ == desiredPose_) return;
+
+    const bool returning = currentPose_ != QStringLiteral("idle");
+    const QString motionPose = returning ? currentPose_ : desiredPose_;
+    const QString nextPose = returning ? QStringLiteral("idle") : desiredPose_;
+    const auto binding = motionBindings_.value(motionPose).toObject();
+    const QString filename = binding.value(returning ? QStringLiteral("leave") : QStringLiteral("enter")).toString();
+    const QByteArray bytes = readAsset(filename);
+    if (bytes.isEmpty())
+    {
+        qWarning() << "Missing activity motion for" << motionPose;
+        currentPose_ = nextPose;
+        return;
+    }
+    auto* motion = LoadMotion(reinterpret_cast<const Csm::csmByte*>(bytes.constData()),
+        static_cast<Csm::csmSizeInt>(bytes.size()), nullptr);
+    if (!motion)
+    {
+        currentPose_ = nextPose;
+        return;
+    }
+    motion->SetLoop(false);
+    motion->SetFadeInTime(0.0F);
+    motion->SetFadeOutTime(0.0F);
+    transitionTarget_ = nextPose;
+    _motionManager->StartMotionPriority(motion, true, 1);
 }
 
 void PetCubismModel::updateIdleAnimation(const float deltaSeconds)
 {
     idleAnimationTime_ += deltaSeconds;
 
-    const float breath = std::clamp(
-        0.5F + 0.5F * std::sin((2.0F * Pi * idleAnimationTime_) / BreathCycleSeconds),
-        0.0F,
-        1.0F);
-    _model->SetParameterValue(breathParameterId_, breath);
+    applyIdleMovement(*_model, idleAnimationTime_);
 
     float eyeOpen = 1.0F;
     if (idleAnimationTime_ >= nextBlinkTime_)

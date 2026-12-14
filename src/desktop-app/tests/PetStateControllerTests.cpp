@@ -4,12 +4,14 @@
 #include "PlatformPaths.hpp"
 #include "StartupSettings.hpp"
 #include "WindowPlacement.hpp"
+#include "ExpressionBindings.hpp"
 
 #include <QDate>
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QJsonArray>
 #include <QSignalSpy>
 #include <QSettings>
 #include <QScopeGuard>
@@ -36,12 +38,66 @@ private Q_SLOTS:
     void permissionToolCallsAreRecognized();
     void functionToolCallsAreRecognized();
     void guardianCompletionsAreIgnored();
+    void additionalSessionDirectoryPublishesEvents();
     void longRunningSessionIsDiscovered();
     void ancientSessionIsDiscovered();
     void dormantSessionCanFinishBetweenHistoryScans();
     void startupSettingCanBeToggled();
     void petPreferencesRoundTrip();
+    void assistantMessageProducesSpeakingEvent();
+    void expressionBindingsPersistByModel();
 };
+
+void PetStateControllerTests::expressionBindingsPersistByModel()
+{
+    QTemporaryDir temporary;
+    QVERIFY(temporary.isValid());
+    const QByteArray old = qgetenv("WHALEMAID_TEST_STATE_DIRECTORY");
+    qputenv("WHALEMAID_TEST_STATE_DIRECTORY", QDir(temporary.path()).filePath("settings").toUtf8());
+    const auto restore = qScopeGuard([old] { if (old.isNull()) qunsetenv("WHALEMAID_TEST_STATE_DIRECTORY"); else qputenv("WHALEMAID_TEST_STATE_DIRECTORY", old); });
+    QFile defaults(QDir(temporary.path()).filePath("expression-bindings.json"));
+    QVERIFY(defaults.open(QIODevice::WriteOnly));
+    defaults.write("{\"thinking\":[\"Exp3/a.exp3.json\"],\"working\":[\"Exp3/b.exp3.json\"]}");
+    defaults.close();
+    QJsonObject override{{"thinking", QJsonArray{QStringLiteral("Exp3/c.exp3.json")}}, {"idle", QJsonArray{}}};
+    QString error;
+    QVERIFY2(ExpressionBindings::save(QStringLiteral("model-a"), override, &error), qPrintable(error));
+    const auto loaded = ExpressionBindings::load(temporary.path(), QStringLiteral("model-a"));
+    QCOMPARE(loaded.value("thinking").toArray().first().toString(), QStringLiteral("Exp3/c.exp3.json"));
+    QCOMPARE(loaded.value("working").toArray().first().toString(), QStringLiteral("Exp3/b.exp3.json"));
+    QVERIFY(loaded.value("idle").isArray());
+    const auto other = ExpressionBindings::load(temporary.path(), QStringLiteral("model-b"));
+    QCOMPARE(other.value("thinking").toArray().first().toString(), QStringLiteral("Exp3/a.exp3.json"));
+}
+
+void PetStateControllerTests::assistantMessageProducesSpeakingEvent()
+{
+    QTemporaryDir temporary;
+    QVERIFY(temporary.isValid());
+    const QByteArray oldHome = qgetenv("CODEX_HOME");
+    const QByteArray oldLocal = qgetenv("LOCALAPPDATA");
+    qputenv("CODEX_HOME", temporary.path().toUtf8());
+    qputenv("LOCALAPPDATA", temporary.path().toUtf8());
+    const auto restore = qScopeGuard([oldHome, oldLocal]() {
+        if (oldHome.isNull()) qunsetenv("CODEX_HOME"); else qputenv("CODEX_HOME", oldHome);
+        if (oldLocal.isNull()) qunsetenv("LOCALAPPDATA"); else qputenv("LOCALAPPDATA", oldLocal);
+    });
+    const QString directory = QDir(temporary.path()).filePath(
+        QStringLiteral("sessions/") + QDate::currentDate().toString(QStringLiteral("yyyy/MM/dd")));
+    QVERIFY(QDir().mkpath(directory));
+    QFile file(QDir(directory).filePath(QStringLiteral("rollout-2026-01-01-test.jsonl")));
+    QVERIFY(file.open(QIODevice::WriteOnly));
+    file.close();
+    CodexActivityWatcher watcher;
+    QSignalSpy events(&watcher, &CodexActivityWatcher::eventDetected);
+    watcher.start();
+    QVERIFY(file.open(QIODevice::Append));
+    file.write("{\"type\":\"event_msg\",\"payload\":{\"type\":\"agent_message\",\"message\":\"private test text\"}}\n");
+    file.close();
+    QTRY_COMPARE_WITH_TIMEOUT(events.count(), 1, 3000);
+    QCOMPARE(events.first().at(0).toString(), QStringLiteral("speaking"));
+    QVERIFY(events.first().at(1).toString().isEmpty());
+}
 
 void PetStateControllerTests::stateChangeIsPublishedOnce()
 {
@@ -635,6 +691,40 @@ void PetStateControllerTests::guardianCompletionsAreIgnored()
     QVERIFY(primary.flush());
     QTRY_COMPARE_WITH_TIMEOUT(events.count(), 1, 3000);
     QCOMPARE(events.at(0).at(0).toString(), QStringLiteral("completed"));
+}
+
+void PetStateControllerTests::additionalSessionDirectoryPublishesEvents()
+{
+    QTemporaryDir temporary;
+    QVERIFY(temporary.isValid());
+    const QString sessionsRoot = QDir(temporary.path()).filePath(QStringLiteral("wsl/sessions"));
+    const QString datePath = QDate::currentDate().toString(QStringLiteral("yyyy/MM/dd"));
+    const QString directory = QDir(sessionsRoot).filePath(datePath);
+
+    CodexActivityWatcher watcher(QDir::toNativeSeparators(sessionsRoot));
+    QSignalSpy events(&watcher, &CodexActivityWatcher::eventDetected);
+    watcher.start();
+
+    QVERIFY(QDir().mkpath(directory));
+    QFile session(QDir(directory).filePath(QStringLiteral("rollout-test-01wsl-session.jsonl")));
+    QVERIFY(session.open(QIODevice::WriteOnly));
+    const QByteArray working =
+        "{\"type\":\"session_meta\",\"payload\":{\"source\":\"vscode\"}}\n"
+        "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\",\"turn_id\":\"wsl-turn\"}}\n"
+        "{\"type\":\"response_item\",\"payload\":{\"type\":\"function_call\"}}\n";
+    QCOMPARE(session.write(working), working.size());
+    QVERIFY(session.flush());
+    QTRY_COMPARE_WITH_TIMEOUT(events.count(), 1, 3000);
+    QCOMPARE(events.at(0).at(0).toString(), QStringLiteral("working"));
+    QCOMPARE(events.at(0).at(2).toString(), QStringLiteral("01wsl-session"));
+    QCOMPARE(events.at(0).at(3).toString(), QStringLiteral("wsl-turn"));
+
+    const QByteArray completed =
+        "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\",\"turn_id\":\"wsl-turn\"}}\n";
+    QCOMPARE(session.write(completed), completed.size());
+    QVERIFY(session.flush());
+    QTRY_COMPARE_WITH_TIMEOUT(events.count(), 2, 3000);
+    QCOMPARE(events.at(1).at(0).toString(), QStringLiteral("completed"));
 }
 
 void PetStateControllerTests::longRunningSessionIsDiscovered()

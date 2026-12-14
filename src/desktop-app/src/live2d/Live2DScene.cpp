@@ -90,3 +90,28 @@ void Live2DScene::setPointer(const float x, const float y)
         model_->setPointer(x, y);
     }
 }
+
+void Live2DScene::setActivity(const QString& activity)
+{
+    if (model_) model_->setActivity(activity);
+}
+
+void Live2DScene::reloadExpressions()
+{
+    if (model_) model_->reloadExpressions();
+}
+
+void Live2DScene::previewExpressions(const QJsonArray& selected, bool enabled)
+{
+    if (model_) model_->previewExpressions(selected, enabled);
+}
+
+void Live2DScene::setFaceTracking(const QJsonObject& values, bool active)
+{
+    if (model_) model_->setFaceTracking(values, active);
+}
+
+void Live2DScene::setSpeaking(bool speaking)
+{
+    if (model_) model_->setSpeaking(speaking);
+}

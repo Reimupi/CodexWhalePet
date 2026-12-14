@@ -7,8 +7,13 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_AUTOMOC ON)
 
-find_package(Qt6 6.7 REQUIRED COMPONENTS Widgets OpenGLWidgets OpenGL Network Test)
+find_package(Qt6 6.7 REQUIRED COMPONENTS Widgets OpenGLWidgets OpenGL Network Test WebSockets)
 qt_standard_project_setup()
+
+qt_add_executable(VtsFaceTrackerTests tests/VtsFaceTrackerTests.cpp src/VtsFaceTracker.cpp src/VtsFaceTracker.hpp)
+target_include_directories(VtsFaceTrackerTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_link_libraries(VtsFaceTrackerTests PRIVATE Qt6::Core Qt6::Network Qt6::WebSockets Qt6::Test)
+target_compile_definitions(VtsFaceTrackerTests PRIVATE QT_NO_KEYWORDS)
 
 set(WHALE_LIVE2D_SDK_ROOT
     "${CMAKE_CURRENT_SOURCE_DIR}/../vendor/CubismSdkForNative-5-r.5"
@@ -37,6 +42,11 @@ qt_add_executable(WhaleMaidPet
     src/StartupSettings.hpp
     src/PetWindow.cpp
     src/PetWindow.hpp
+    src/ExpressionEditor.cpp
+    src/ExpressionEditor.hpp
+    src/ExpressionBindings.hpp
+    src/VtsFaceTracker.cpp
+    src/VtsFaceTracker.hpp
     src/UsagePanel.cpp
     src/UsagePanel.hpp
 )
@@ -54,6 +64,7 @@ target_link_libraries(WhaleMaidPet PRIVATE
     Qt6::OpenGLWidgets
     Qt6::OpenGL
     Qt6::Network
+    Qt6::WebSockets
 )
 if(TARGET WhaleMaidHook)
     target_link_libraries(WhaleMaidHook PRIVATE
@@ -81,15 +92,33 @@ if(WHALE_ENABLE_LIVE2D)
     set(CUBISM_FRAMEWORK_PATH "${WHALE_LIVE2D_SDK_ROOT}/Framework")
     set(CUBISM_GLEW_PATH "${WHALE_LIVE2D_SDK_ROOT}/Samples/OpenGL/thirdParty/glew")
 
-    set(BUILD_UTILS OFF CACHE BOOL "" FORCE)
-    set(ONLY_LIBS ON CACHE BOOL "" FORCE)
-    add_subdirectory(
-        "${CUBISM_GLEW_PATH}/build/cmake"
-        "${CMAKE_CURRENT_BINARY_DIR}/glew"
-        EXCLUDE_FROM_ALL)
+    if(MINGW)
+        find_package(GLEW REQUIRED)
+        set(CUBISM_GLEW_PATH "${GLEW_INCLUDE_DIRS}")
+        set(WHALE_GLEW_TARGET GLEW::GLEW)
+    else()
+        set(BUILD_UTILS OFF CACHE BOOL "" FORCE)
+        set(ONLY_LIBS ON CACHE BOOL "" FORCE)
+        add_subdirectory(
+            "${CUBISM_GLEW_PATH}/build/cmake"
+            "${CMAKE_CURRENT_BINARY_DIR}/glew"
+            EXCLUDE_FROM_ALL)
+        set(CUBISM_GLEW_PATH "${CUBISM_GLEW_PATH}/include")
+        set(WHALE_GLEW_TARGET glew_s)
+    endif()
 
-    add_library(Live2DCubismCore STATIC IMPORTED GLOBAL)
-    if(WIN32)
+    if(MINGW)
+        add_library(Live2DCubismCore SHARED IMPORTED GLOBAL)
+        set_target_properties(Live2DCubismCore PROPERTIES
+            IMPORTED_IMPLIB "${CUBISM_CORE_PATH}/dll/windows/x86_64/Live2DCubismCore.lib"
+            IMPORTED_LOCATION "${CUBISM_CORE_PATH}/dll/windows/x86_64/Live2DCubismCore.dll"
+            INTERFACE_INCLUDE_DIRECTORIES "${CUBISM_CORE_PATH}/include")
+        set(CUBISM_PLATFORM_DEFINITION CSM_TARGET_WIN_GL)
+        add_custom_command(TARGET WhaleMaidPet POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "$<TARGET_FILE:Live2DCubismCore>" "$<TARGET_FILE_DIR:WhaleMaidPet>")
+    elseif(WIN32)
+        add_library(Live2DCubismCore STATIC IMPORTED GLOBAL)
         set(CUBISM_CORE_LIBRARY_DIR "${CUBISM_CORE_PATH}/lib/windows/x86_64/143")
         set_target_properties(Live2DCubismCore PROPERTIES
             IMPORTED_LOCATION_RELEASE "${CUBISM_CORE_LIBRARY_DIR}/Live2DCubismCore_MD.lib"
@@ -97,6 +126,7 @@ if(WHALE_ENABLE_LIVE2D)
             INTERFACE_INCLUDE_DIRECTORIES "${CUBISM_CORE_PATH}/include")
         set(CUBISM_PLATFORM_DEFINITION CSM_TARGET_WIN_GL)
     elseif(UNIX AND NOT APPLE)
+        add_library(Live2DCubismCore STATIC IMPORTED GLOBAL)
         set_target_properties(Live2DCubismCore PROPERTIES
             IMPORTED_LOCATION "${CUBISM_CORE_PATH}/lib/linux/x86_64/libLive2DCubismCore.a"
             INTERFACE_INCLUDE_DIRECTORIES "${CUBISM_CORE_PATH}/include")
@@ -106,15 +136,21 @@ if(WHALE_ENABLE_LIVE2D)
     endif()
 
     set(FRAMEWORK_SOURCE OpenGL)
-    set(RENDER_INCLUDE_PATH "${CUBISM_GLEW_PATH}/include")
+    set(RENDER_INCLUDE_PATH "${CUBISM_GLEW_PATH}")
     add_subdirectory(
         "${CUBISM_FRAMEWORK_PATH}"
         "${CMAKE_CURRENT_BINARY_DIR}/CubismFramework")
     target_compile_definitions(Framework PUBLIC
-        ${CUBISM_PLATFORM_DEFINITION}
-        GLEW_STATIC)
-    target_include_directories(Framework PUBLIC "${CUBISM_GLEW_PATH}/include")
-    target_link_libraries(Framework PUBLIC Live2DCubismCore glew_s)
+        ${CUBISM_PLATFORM_DEFINITION})
+    if(MINGW)
+        # The SDK's Windows OpenGL loader assigns a function pointer to void*.
+        target_compile_options(Framework PRIVATE -fpermissive)
+    endif()
+    if(NOT MINGW)
+        target_compile_definitions(Framework PUBLIC GLEW_STATIC)
+    endif()
+    target_include_directories(Framework PUBLIC "${CUBISM_GLEW_PATH}")
+    target_link_libraries(Framework PUBLIC Live2DCubismCore ${WHALE_GLEW_TARGET})
 
     find_package(OpenGL REQUIRED)
 
@@ -132,16 +168,24 @@ if(WHALE_ENABLE_LIVE2D)
         "${CMAKE_CURRENT_SOURCE_DIR}/src"
         "${CUBISM_FRAMEWORK_PATH}/src"
         "${CUBISM_CORE_PATH}/include"
-        "${CUBISM_GLEW_PATH}/include")
-    target_link_libraries(WhaleMaidPet PRIVATE Framework glew_s OpenGL::GL)
+        "${CUBISM_GLEW_PATH}")
+    target_link_libraries(WhaleMaidPet PRIVATE Framework ${WHALE_GLEW_TARGET} OpenGL::GL)
     target_compile_definitions(WhaleMaidPet PRIVATE
         WHALE_HAS_LIVE2D=1
-        ${CUBISM_PLATFORM_DEFINITION}
-        GLEW_STATIC)
+        ${CUBISM_PLATFORM_DEFINITION})
+
+    qt_add_executable(DeepSeekMotionTests
+        tests/DeepSeekMotionTests.cpp
+        src/PlatformPaths.cpp
+        src/live2d/CubismAllocator.cpp
+        src/live2d/CubismRuntime.cpp)
+    target_include_directories(DeepSeekMotionTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(DeepSeekMotionTests PRIVATE Qt6::Core Framework ${WHALE_GLEW_TARGET} OpenGL::GL)
 
     if(UNIX AND NOT APPLE)
         qt_add_executable(WhaleMaidLive2DWindow
             src/live2d_window_main.cpp
+            src/PlatformPaths.cpp
             src/CharacterWidget.cpp
             src/CharacterWidget.hpp
             src/live2d/CubismAllocator.cpp
@@ -157,7 +201,7 @@ if(WHALE_ENABLE_LIVE2D)
             "${CMAKE_CURRENT_SOURCE_DIR}/src"
             "${CUBISM_FRAMEWORK_PATH}/src"
             "${CUBISM_CORE_PATH}/include"
-            "${CUBISM_GLEW_PATH}/include")
+            "${CUBISM_GLEW_PATH}")
         target_link_libraries(WhaleMaidLive2DWindow PRIVATE
             Qt6::Widgets
             Qt6::OpenGLWidgets
@@ -250,6 +294,15 @@ if(TARGET WhaleMaidHook)
 endif()
 
 enable_testing()
+
+add_executable(WhaleMaidMaskBufferTests tests/test_mask_buffer_sizing.cpp)
+add_test(NAME WhaleMaidMaskBufferTests COMMAND WhaleMaidMaskBufferTests)
+
+qt_add_executable(ExpressionEditorTests tests/ExpressionEditorTests.cpp src/ExpressionEditor.cpp src/PlatformPaths.cpp)
+target_include_directories(ExpressionEditorTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_link_libraries(ExpressionEditorTests PRIVATE Qt6::Widgets Qt6::Test)
+target_compile_definitions(ExpressionEditorTests PRIVATE QT_NO_KEYWORDS)
+add_test(NAME ExpressionEditorTests COMMAND ExpressionEditorTests -platform offscreen)
 
 qt_add_executable(WhaleMaidUsageTests
     tests/UsagePanelTests.cpp

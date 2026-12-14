@@ -26,6 +26,7 @@ int main(int argc, char* argv[])
     format.setAlphaBufferSize(8);
     format.setDepthBufferSize(24);
     format.setStencilBufferSize(8);
+    format.setSamples(4);
     format.setSwapInterval(1);
     QSurfaceFormat::setDefaultFormat(format);
 

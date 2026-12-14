@@ -16,6 +16,7 @@
 #include <QMouseEvent>
 #include <QPainter>
 #include <QOpenGLContext>
+#include <QScreen>
 
 #include <algorithm>
 #include <cmath>
@@ -36,6 +37,7 @@ CharacterWidget::CharacterWidget(QWidget* parent)
     setMouseTracking(true);
     setCursor(Qt::OpenHandCursor);
     setUpdateBehavior(QOpenGLWidget::NoPartialUpdate);
+    gazeClock_.start();
 
     animationTimer_.setTimerType(Qt::PreciseTimer);
     animationTimer_.setInterval(16);
@@ -83,6 +85,57 @@ void CharacterWidget::setCharacterPixmap(const QPixmap& pixmap)
     update();
 }
 
+void CharacterWidget::setActivity(const QString& activity)
+{
+    activity_ = activity;
+#if defined(WHALE_HAS_LIVE2D)
+    if (live2D_) {
+        live2D_->setActivity(activity_);
+        live2D_->setSpeaking(speaking_ || activity_ == QStringLiteral("working"));
+    }
+#endif
+}
+
+void CharacterWidget::reloadExpressions()
+{
+#if defined(WHALE_HAS_LIVE2D)
+    if (live2D_) live2D_->reloadExpressions();
+#endif
+}
+
+void CharacterWidget::previewExpressions(const QJsonArray& selected, bool enabled)
+{
+    expressionPreview_ = enabled;
+    previewExpressions_ = selected;
+#if defined(WHALE_HAS_LIVE2D)
+    if (live2D_) live2D_->previewExpressions(selected, enabled);
+#endif
+}
+
+void CharacterWidget::setFaceTracking(const QJsonObject& values, bool active)
+{
+    faceValues_ = values;
+    faceActive_ = active;
+#if defined(WHALE_HAS_LIVE2D)
+    if (live2D_) live2D_->setFaceTracking(values, active);
+#endif
+}
+
+void CharacterWidget::setFaceModeEnabled(bool enabled)
+{
+    faceModeEnabled_ = enabled;
+    QPointF ignored;
+    idleGaze_.update(QCursor::pos(), gazeClock_.elapsed(), true, ignored);
+}
+
+void CharacterWidget::setSpeaking(bool speaking)
+{
+    speaking_ = speaking;
+#if defined(WHALE_HAS_LIVE2D)
+    if (live2D_) live2D_->setSpeaking(speaking_ || activity_ == QStringLiteral("working"));
+#endif
+}
+
 void CharacterWidget::setDragLocked(const bool locked)
 {
     dragLocked_ = locked;
@@ -117,6 +170,10 @@ void CharacterWidget::initializeGL()
         {
             live2D_.reset();
         }
+        if (live2D_) live2D_->setActivity(activity_);
+        if (live2D_ && expressionPreview_) live2D_->previewExpressions(previewExpressions_, true);
+        if (live2D_) live2D_->setFaceTracking(faceValues_, faceActive_);
+        if (live2D_) live2D_->setSpeaking(speaking_ || activity_ == QStringLiteral("working"));
     }
 #endif
 }
@@ -126,20 +183,30 @@ void CharacterWidget::paintGL()
 #if defined(WHALE_HAS_LIVE2D)
     if (live2D_)
     {
-        const QPoint cursor = mapFromGlobal(QCursor::pos());
-        const float horizontalRange = std::max(1.0F, static_cast<float>(width()) * 0.9F);
-        const float verticalRange = std::max(1.0F, static_cast<float>(height()) * 0.75F);
-        const float eyeCenterX = static_cast<float>(width()) * 0.5F;
-        const float eyeCenterY = static_cast<float>(height()) * 0.28F;
+        const QPoint eyeCenter = mapToGlobal(QPoint(width() / 2, qRound(height() * 0.28)));
+        const QPoint cursor = QCursor::pos();
+        QScreen* screen = QGuiApplication::screenAt(eyeCenter);
+        if (!screen) screen = QGuiApplication::primaryScreen();
+        const QRect desktop = screen ? screen->virtualGeometry() : QRect(eyeCenter, QSize(1, 1));
+        const float dx = static_cast<float>(cursor.x() - eyeCenter.x());
+        const float dy = static_cast<float>(eyeCenter.y() - cursor.y());
+        const float horizontalRange = std::max(static_cast<float>(width()) * 0.9F,
+            static_cast<float>(dx < 0 ? eyeCenter.x() - desktop.left() : desktop.right() - eyeCenter.x()));
+        const float verticalRange = std::max(static_cast<float>(height()) * 0.75F,
+            static_cast<float>(dy > 0 ? eyeCenter.y() - desktop.top() : desktop.bottom() - eyeCenter.y()));
         const float pointerX = std::clamp(
-            (static_cast<float>(cursor.x()) - eyeCenterX) / horizontalRange,
+            dx / std::max(1.0F, horizontalRange),
             -1.0F,
             1.0F);
         const float pointerY = std::clamp(
-            (eyeCenterY - static_cast<float>(cursor.y())) / verticalRange,
+            dy / std::max(1.0F, verticalRange),
             -1.0F,
             1.0F);
-        live2D_->setPointer(pointerX, pointerY);
+        QPointF gaze;
+        const bool wandering = idleGaze_.update(cursor, gazeClock_.elapsed(),
+            faceModeEnabled_ || activity_ != QStringLiteral("idle") || speaking_, gaze);
+        live2D_->setPointer(faceActive_ ? 0.0F : (wandering ? static_cast<float>(gaze.x()) : pointerX),
+                            faceActive_ ? 0.0F : (wandering ? static_cast<float>(gaze.y()) : pointerY));
 
         const qreal ratio = devicePixelRatioF();
         live2D_->render(

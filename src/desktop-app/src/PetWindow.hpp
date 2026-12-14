@@ -17,8 +17,10 @@ class QFrame;
 class QLabel;
 class QMoveEvent;
 class QScreen;
+class QThread;
 class QTimer;
 class QVBoxLayout;
+class VtsFaceTracker;
 
 class PetWindow final : public QWidget
 {
@@ -83,6 +85,8 @@ private:
     [[nodiscard]] QPoint clampedTopLeft(const QPoint& requested) const;
     PetStateController state_;
     CharacterWidget* character_ = nullptr;
+    VtsFaceTracker* faceTracker_ = nullptr;
+    QString faceTrackingStatus_ = QStringLiteral("面捕已关闭");
     UsagePanel* usagePanel_ = nullptr;
     void positionUsagePanel();
     QWidget* noticeHost_ = nullptr;
@@ -93,6 +97,8 @@ private:
     QPoint windowScaleTopLeftAnchor_;
     bool windowScaleActive_ = false;
     QTimer* screenChangeTimer_ = nullptr;
+    QTimer* speakingTimer_ = nullptr;
+    QThread* wslWatcherThread_ = nullptr;
     QString positionScreenName_;
     QPointF relativePosition_;
     bool restoringScreenPosition_ = false;

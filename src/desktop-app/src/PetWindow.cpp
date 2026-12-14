@@ -3,6 +3,9 @@
 #include "CharacterWidget.hpp"
 #include "UsagePanel.hpp"
 #include "CodexActivityWatcher.hpp"
+#include "VtsFaceTracker.hpp"
+#include "ExpressionEditor.hpp"
+#include <QToolTip>
 #include "CodexStatusBridge.hpp"
 #include "PetPreferences.hpp"
 #include "PlatformPaths.hpp"
@@ -43,6 +46,7 @@
 #include <QScreen>
 #include <QSignalBlocker>
 #include <QSlider>
+#include <QThread>
 #include <QVBoxLayout>
 #include <QToolButton>
 #include <QTimer>
@@ -437,6 +441,11 @@ PetWindow::PetWindow(QWidget* parent)
 
 PetWindow::~PetWindow()
 {
+    if (wslWatcherThread_)
+    {
+        wslWatcherThread_->quit();
+        wslWatcherThread_->wait();
+    }
     delete usagePanel_;
     delete noticeHost_;
     noticeHost_ = nullptr;
@@ -602,6 +611,16 @@ void PetWindow::positionNoticeHost()
 
 void PetWindow::connectInteractions()
 {
+    speakingTimer_ = new QTimer(this);
+    speakingTimer_->setSingleShot(true);
+    connect(speakingTimer_, &QTimer::timeout, this, [this] { character_->setSpeaking(false); });
+    faceTracker_ = new VtsFaceTracker(this);
+    connect(faceTracker_, &VtsFaceTracker::sample, character_, &CharacterWidget::setFaceTracking);
+    connect(faceTracker_, &VtsFaceTracker::statusChanged, this, [this](const QString& status) {
+        faceTrackingStatus_ = status;
+        character_->setFaceModeEnabled(faceTracker_->enabled());
+        QToolTip::showText(QCursor::pos(), status, this);
+    });
     connect(character_, &CharacterWidget::clicked, this, [this]() {
         if (!usageEnabled_) return;
         character_->refreshSilhouette();
@@ -613,9 +632,11 @@ void PetWindow::connectInteractions()
                 switch (state)
                 {
                 case PetStateController::PrimaryState::Idle:
+                    character_->setActivity(QStringLiteral("idle"));
                     fadeTransientNotices(0);
                     break;
                 case PetStateController::PrimaryState::Thinking:
+                    character_->setActivity(QStringLiteral("thinking"));
                     fadePersistentNotices(0);
                     addNotice(
                         QStringLiteral("thinking"),
@@ -623,6 +644,7 @@ void PetWindow::connectInteractions()
                         false);
                     break;
                 case PetStateController::PrimaryState::Working:
+                    character_->setActivity(QStringLiteral("working"));
                     fadePersistentNotices(0);
                     addNotice(
                         QStringLiteral("working"),
@@ -630,6 +652,7 @@ void PetWindow::connectInteractions()
                         false);
                     break;
                 case PetStateController::PrimaryState::AwaitingApproval:
+                    character_->setActivity(QStringLiteral("approval"));
                     addNotice(
                         QStringLiteral("approval"),
                         QStringLiteral("请求批准"),
@@ -678,6 +701,23 @@ void PetWindow::connectInteractions()
         QTimer::singleShot(0, activityWatcher, [activityWatcher]() {
             activityWatcher->start();
         });
+
+        const QString wslSessions = QDir::fromNativeSeparators(
+            qEnvironmentVariable("WHALEMAID_WSL_SESSIONS"));
+        if (!wslSessions.isEmpty() && QDir::isAbsolutePath(wslSessions)
+            && QDir::cleanPath(wslSessions) != activityWatcher->sessionDirectory())
+        {
+            // WSL filesystem access can wait on the distribution. Keep it off the UI thread.
+            wslWatcherThread_ = new QThread(this);
+            auto* wslWatcher = new CodexActivityWatcher(wslSessions);
+            wslWatcher->moveToThread(wslWatcherThread_);
+            connect(wslWatcherThread_, &QThread::started,
+                    wslWatcher, &CodexActivityWatcher::start, Qt::QueuedConnection);
+            connect(wslWatcherThread_, &QThread::finished, wslWatcher, &QObject::deleteLater);
+            connect(wslWatcher, &CodexActivityWatcher::eventDetected,
+                    this, &PetWindow::handleCodexEvent);
+            wslWatcherThread_->start();
+        }
     }
 }
 
@@ -800,6 +840,12 @@ void PetWindow::showContextMenu(const QPoint& globalPosition)
     QAction* lockPetAction = menu.addAction(QStringLiteral("锁定桌宠"));
     lockPetAction->setCheckable(true);
     lockPetAction->setChecked(petLocked_);
+    QAction* faceAction = menu.addAction(QStringLiteral("VTube Studio 面捕"));
+    faceAction->setCheckable(true);
+    faceAction->setChecked(faceTracker_ && faceTracker_->enabled());
+    QAction* faceStatus = menu.addAction(faceTrackingStatus_);
+    faceStatus->setEnabled(false);
+    QAction* expressionEditor = menu.addAction(QStringLiteral("状态表情设置…"));
     QAction* clearNoticesAction = menu.addAction(QStringLiteral("清除提示"));
     clearNoticesAction->setEnabled(!noticeHost_->findChildren<QFrame*>(
         QString(), Qt::FindDirectChildrenOnly).isEmpty());
@@ -813,7 +859,20 @@ void PetWindow::showContextMenu(const QPoint& globalPosition)
         return;
     }
 
-    if (selected == abovePlacement || selected == leftPlacement)
+    if (selected == expressionEditor)
+    {
+        const QString directory = QCoreApplication::applicationDirPath() + QStringLiteral("/Resources/WhaleMaid");
+        if (editExpressionBindings(this, directory, QStringLiteral("WhaleMaid-runtime-v1"),
+                [this](const QJsonArray& expressions, bool enabled) {
+                    character_->previewExpressions(expressions, enabled);
+                }))
+            character_->reloadExpressions();
+    }
+    else if (selected == faceAction)
+    {
+        faceTracker_->setEnabled(faceAction->isChecked());
+    }
+    else if (selected == abovePlacement || selected == leftPlacement)
     {
         noticePlacement_ = selected == leftPlacement
             ? QStringLiteral("left")
@@ -1148,6 +1207,12 @@ void PetWindow::handleCodexEvent(
     const QString& sessionId,
     const QString& turnId)
 {
+    if (status == QStringLiteral("speaking"))
+    {
+        character_->setSpeaking(true);
+        speakingTimer_->start(2200);
+        return;
+    }
     if (status == QStringLiteral("activate"))
     {
         show();

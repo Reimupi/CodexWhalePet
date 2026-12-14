@@ -1,5 +1,6 @@
 #include "UsagePanel.hpp"
 #include "CharacterWidget.hpp"
+#include "IdleGaze.hpp"
 #include <QLabel>
 #include <QJsonDocument>
 #include <QSignalSpy>
@@ -9,6 +10,21 @@ class UsagePanelTests : public QObject
 {
     Q_OBJECT
 private Q_SLOTS:
+    void idleGazeFollowsMouseAndFaceMode()
+    {
+        IdleGaze gaze;
+        QPointF target;
+        QVERIFY(!gaze.update(QPoint(10, 10), 0, false, target));
+        QVERIFY(!gaze.update(QPoint(10, 10), 4999, false, target));
+        QVERIFY(gaze.update(QPoint(10, 10), 5000, false, target));
+        QVERIFY(!target.isNull());
+        QVERIFY(!gaze.update(QPoint(11, 10), 5001, false, target));
+        QVERIFY(!gaze.update(QPoint(11, 10), 10000, false, target));
+        QVERIFY(gaze.update(QPoint(11, 10), 10001, false, target));
+        QVERIFY(!gaze.update(QPoint(11, 10), 10002, true, target));
+        QVERIFY(!gaze.update(QPoint(11, 10), 15001, false, target));
+        QVERIFY(gaze.update(QPoint(11, 10), 15002, false, target));
+    }
     void silhouetteInset()
     {
         QImage image(40,40,QImage::Format_ARGB32);

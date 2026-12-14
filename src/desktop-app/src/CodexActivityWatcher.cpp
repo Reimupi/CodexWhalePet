@@ -26,6 +26,15 @@ constexpr qint64 NewlyDiscoveredLogTailBytes = 64 * 1024;
 constexpr qint64 RecentApprovalWindowMs = 30 * 1000;
 constexpr qsizetype MaximumRecentApprovalKeys = 256;
 
+QString defaultSessionDirectory()
+{
+    const QString configured = qEnvironmentVariable("CODEX_HOME");
+    const QDir home(configured.isEmpty()
+        ? QDir::home().filePath(QStringLiteral(".codex"))
+        : configured);
+    return home.absoluteFilePath(QStringLiteral("sessions"));
+}
+
 QStringList desktopLogRoots(const QString& localAppData)
 {
     QStringList candidates;
@@ -135,7 +144,16 @@ QString toolArguments(const QJsonObject& payload, const QString& field)
 }
 
 CodexActivityWatcher::CodexActivityWatcher(QObject* parent)
+    : CodexActivityWatcher(QString(), parent)
+{
+}
+
+CodexActivityWatcher::CodexActivityWatcher(const QString& sessionDirectory, QObject* parent)
     : QObject(parent)
+    , sessionDirectory_(sessionDirectory.isEmpty()
+          ? defaultSessionDirectory()
+          : QDir::cleanPath(QDir::fromNativeSeparators(sessionDirectory)))
+    , watchDesktopLogs_(sessionDirectory.isEmpty())
     , timer_(new QTimer(this))
 {
     timer_->setInterval(250);
@@ -148,14 +166,6 @@ void CodexActivityWatcher::start()
     discoverFiles();
     initialDiscoveryComplete_ = true;
     timer_->start();
-}
-
-QString CodexActivityWatcher::codexHome() const
-{
-    const QString configured = qEnvironmentVariable("CODEX_HOME");
-    return configured.isEmpty()
-        ? QDir::home().filePath(QStringLiteral(".codex"))
-        : QDir(configured).absolutePath();
 }
 
 void CodexActivityWatcher::poll()
@@ -219,8 +229,7 @@ void CodexActivityWatcher::pollHistory()
     }
     if (!historyScan_.valid() && now >= nextHistoryScan_)
     {
-        const QString root = QDir(codexHome()).filePath(QStringLiteral("sessions"));
-        historyScan_ = std::async(std::launch::async, [root]() {
+        historyScan_ = std::async(std::launch::async, [root = sessionDirectory_]() {
             QFileInfoList files;
             QDirIterator it(root, {QStringLiteral("rollout-*.jsonl")},
                             QDir::Files, QDirIterator::Subdirectories);
@@ -230,15 +239,20 @@ void CodexActivityWatcher::pollHistory()
     }
 }
 
-void CodexActivityWatcher::discoverFiles()
+void CodexActivityWatcher::discoverSessionFiles()
 {
+    const QDir root(sessionDirectory_);
+    if (!root.exists())
+    {
+        return;
+    }
     const QDate today = QDate::currentDate();
     QFileInfoList sessionCandidates;
     for (int dayOffset = 0; dayOffset > -SessionDiscoveryDays; --dayOffset)
     {
         const QDate date = today.addDays(dayOffset);
-        const QString directoryPath = QDir(codexHome()).filePath(
-            QStringLiteral("sessions/%1/%2/%3")
+        const QString directoryPath = root.filePath(
+            QStringLiteral("%1/%2/%3")
                 .arg(date.year(), 4, 10, QLatin1Char('0'))
                 .arg(date.month(), 2, 10, QLatin1Char('0'))
                 .arg(date.day(), 2, 10, QLatin1Char('0')));
@@ -272,7 +286,16 @@ void CodexActivityWatcher::discoverFiles()
             readSessionFile(path, true);
         }
     }
+}
 
+void CodexActivityWatcher::discoverFiles()
+{
+    discoverSessionFiles();
+    if (!watchDesktopLogs_)
+    {
+        return;
+    }
+    const QDate today = QDate::currentDate();
     const QString localAppData = qEnvironmentVariable("LOCALAPPDATA");
     if (!localAppData.isEmpty())
     {
@@ -443,9 +466,14 @@ void CodexActivityWatcher::processSessionLine(
 
     if (recordType == QStringLiteral("event_msg"))
     {
-        if (payloadType == QStringLiteral("task_started")
-            || payloadType == QStringLiteral("user_message")
-            || payloadType == QStringLiteral("agent_message"))
+        if (payloadType == QStringLiteral("agent_message"))
+        {
+            // This is a completed message record, not a streaming token event.
+            // Do not inspect or forward its text.
+            if (emitEvents) Q_EMIT eventDetected(QStringLiteral("speaking"), {}, state.sessionId, state.turnId);
+        }
+        else if (payloadType == QStringLiteral("task_started")
+            || payloadType == QStringLiteral("user_message"))
         {
             publish(state, QStringLiteral("thinking"),
                     QStringLiteral("正在理解你的任务"), state.turnId, emitEvents);

@@ -1,10 +1,16 @@
+# 本机构建、预览和发布产物
 /build/
+/build-*/
 /dist/
+
+# 单独取得的模型和运行资源
+/model-source/
+*.zip
+
+# 编辑器、缓存和本机日志
 /.vs/
 /.vscode/
+__pycache__/
 *.user
-*.zip
 *.log
 hooks.json.whalemaid-backup-*
-/src/desktop-app/Resources/
-/src/desktop-app/assets/

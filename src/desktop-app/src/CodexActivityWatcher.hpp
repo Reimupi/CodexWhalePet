@@ -16,7 +16,9 @@ class CodexActivityWatcher final : public QObject
 
 public:
     explicit CodexActivityWatcher(QObject* parent = nullptr);
+    explicit CodexActivityWatcher(const QString& sessionDirectory, QObject* parent = nullptr);
     void start();
+    [[nodiscard]] const QString& sessionDirectory() const { return sessionDirectory_; }
 
 Q_SIGNALS:
     void eventDetected(
@@ -45,6 +47,7 @@ private:
 
     void poll();
     void discoverFiles();
+    void discoverSessionFiles();
     void pollHistory();
     std::future<QFileInfoList> historyScan_;
     qint64 nextHistoryScan_ = 0;
@@ -59,8 +62,8 @@ private:
         const QString& turnId,
         bool emitEvents);
     void readDesktopLog(const QString& path);
-    [[nodiscard]] QString codexHome() const;
-
+    const QString sessionDirectory_;
+    const bool watchDesktopLogs_;
     QTimer* timer_ = nullptr;
     QHash<QString, SessionFileState> sessionFiles_;
     QHash<QString, LogFileState> logFiles_;
